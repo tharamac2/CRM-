@@ -56,3 +56,4 @@ generate_pdf.py
 # Claude Code internal
 .claude/
 .github_backup/
+.github/
