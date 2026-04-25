@@ -76,7 +76,7 @@ async def seed():
 
         await db.commit()
 
-    print("\n✓ Seed complete! Demo credentials:")
+    print("\nSeed complete! Demo credentials:")
     print("  Level 4 (Admin):   admin@crm.com    / Admin@1234")
     print("  Level 3 (Manager): manager@crm.com  / Manager@1234")
     print("  Level 2 (BDM):     bdm@crm.com      / Bdm@1234")

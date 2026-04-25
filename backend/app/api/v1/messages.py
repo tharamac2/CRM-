@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from datetime import datetime, timezone
 from app.core.database import get_db
 from app.models.message import Message, Channel, ChannelMember
@@ -16,12 +16,14 @@ def _needs_approval(sender_level: int, recipient_level: int) -> bool:
     return (recipient_level - sender_level) >= 2
 
 
+# ── Messages ────────────────────────────────────────────────────────────────
+
 @router.get("", response_model=list[MessageOut])
 async def list_messages(
     channel_id: str | None = None,
     recipient_id: str | None = None,
     page: int = Query(1, ge=1),
-    limit: int = Query(20, ge=1, le=100),
+    limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -30,13 +32,15 @@ async def list_messages(
         q = q.where(Message.channel_id == channel_id)
     elif recipient_id:
         q = q.where(
-            ((Message.sender_id == current_user.id) & (Message.recipient_id == recipient_id))
-            | ((Message.sender_id == recipient_id) & (Message.recipient_id == current_user.id))
+            or_(
+                (Message.sender_id == current_user.id) & (Message.recipient_id == recipient_id),
+                (Message.sender_id == recipient_id) & (Message.recipient_id == current_user.id),
+            )
         )
     else:
         q = q.where(Message.recipient_id == current_user.id)
 
-    q = q.order_by(Message.created_at.desc()).offset((page - 1) * limit).limit(limit)
+    q = q.order_by(Message.created_at.asc()).offset((page - 1) * limit).limit(limit)
     result = await db.execute(q)
     return result.scalars().all()
 
@@ -66,6 +70,7 @@ async def send_message(
     )
     db.add(msg)
     await db.flush()
+    await db.refresh(msg)
     return msg
 
 
@@ -75,7 +80,10 @@ async def pending_approval(
     current_user: User = Depends(require_level(2)),
 ):
     result = await db.execute(
-        select(Message).where(Message.requires_approval == 1, Message.approved_by.is_(None))
+        select(Message).where(
+            Message.requires_approval == 1,
+            Message.approved_by.is_(None),
+        ).order_by(Message.created_at.asc())
     )
     return result.scalars().all()
 
@@ -84,7 +92,7 @@ async def pending_approval(
 async def approve_message(
     message_id: str,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_level(3)),
+    current_user: User = Depends(require_level(2)),
 ):
     result = await db.execute(select(Message).where(Message.id == message_id))
     msg = result.scalar_one_or_none()
@@ -103,22 +111,32 @@ async def get_thread(
     current_user: User = Depends(get_current_user),
 ):
     result = await db.execute(
-        select(Message).where(Message.parent_message_id == message_id)
+        select(Message)
+        .where(Message.parent_message_id == message_id)
+        .order_by(Message.created_at.asc())
     )
     return result.scalars().all()
 
 
-# Channels
+# ── Channels ─────────────────────────────────────────────────────────────────
+
 @channels_router.get("", response_model=list[ChannelOut])
 async def list_channels(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    result = await db.execute(
-        select(Channel)
-        .join(ChannelMember, ChannelMember.channel_id == Channel.id)
-        .where(ChannelMember.user_id == current_user.id, Channel.is_active == 1)
-    )
+    # L3+ see all active channels; L1/L2 see only channels they belong to
+    if current_user.hierarchy_level >= 3:
+        result = await db.execute(
+            select(Channel).where(Channel.is_active == 1).order_by(Channel.name)
+        )
+    else:
+        result = await db.execute(
+            select(Channel)
+            .join(ChannelMember, ChannelMember.channel_id == Channel.id)
+            .where(ChannelMember.user_id == current_user.id, Channel.is_active == 1)
+            .order_by(Channel.name)
+        )
     return result.scalars().all()
 
 
@@ -126,13 +144,14 @@ async def list_channels(
 async def create_channel(
     payload: ChannelCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_level(3)),
+    current_user: User = Depends(require_level(2)),
 ):
     channel = Channel(**payload.model_dump(), created_by=current_user.id)
     db.add(channel)
     await db.flush()
-    member = ChannelMember(channel_id=channel.id, user_id=current_user.id)
-    db.add(member)
+    await db.refresh(channel)
+    # Auto-add creator as member
+    db.add(ChannelMember(channel_id=channel.id, user_id=current_user.id))
     return channel
 
 
@@ -141,9 +160,37 @@ async def add_members(
     channel_id: str,
     payload: ChannelMemberAdd,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_level(3)),
+    current_user: User = Depends(require_level(2)),
 ):
+    added = 0
     for uid in payload.user_ids:
-        member = ChannelMember(channel_id=channel_id, user_id=uid)
-        db.add(member)
-    return {"channel_id": channel_id, "added": len(payload.user_ids)}
+        # Skip duplicates — check if already a member
+        existing = await db.execute(
+            select(ChannelMember).where(
+                ChannelMember.channel_id == channel_id,
+                ChannelMember.user_id == uid,
+            )
+        )
+        if existing.scalar_one_or_none() is None:
+            db.add(ChannelMember(channel_id=channel_id, user_id=uid))
+            added += 1
+    return {"channel_id": channel_id, "added": added}
+
+
+@channels_router.delete("/{channel_id}/members/{user_id}")
+async def remove_member(
+    channel_id: str,
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_level(2)),
+):
+    result = await db.execute(
+        select(ChannelMember).where(
+            ChannelMember.channel_id == channel_id,
+            ChannelMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if member:
+        await db.delete(member)
+    return {"removed": user_id}

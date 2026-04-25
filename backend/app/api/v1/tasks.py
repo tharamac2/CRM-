@@ -75,6 +75,7 @@ async def create_task(
     task = Task(**payload.model_dump(), assigned_by=current_user.id)
     db.add(task)
     await db.flush()
+    await db.refresh(task)
     return task
 
 

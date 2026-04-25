@@ -103,6 +103,7 @@ async def create_lead(
     )
     db.add(lead)
     await db.flush()
+    await db.refresh(lead)
     return lead
 
 

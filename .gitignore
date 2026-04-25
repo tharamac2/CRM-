@@ -44,3 +44,15 @@ logs/
 # Alembic
 alembic/versions/*.py
 !alembic/versions/.gitkeep
+
+# SQLite local DB
+*.db
+*.sqlite3
+
+# Generated files
+*.pdf
+generate_pdf.py
+
+# Claude Code internal
+.claude/
+.github_backup/

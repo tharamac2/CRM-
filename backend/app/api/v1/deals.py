@@ -83,6 +83,7 @@ async def create_deal(
     deal = Deal(**payload.model_dump(), owner_id=current_user.id)
     db.add(deal)
     await db.flush()
+    await db.refresh(deal)
     return deal
 
 

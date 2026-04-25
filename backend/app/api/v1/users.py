@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.core.security import hash_password
 from app.models.user import User
@@ -11,6 +12,11 @@ from app.api.deps import get_current_user, require_level
 router = APIRouter(prefix="/users", tags=["users"])
 
 
+def _user_query():
+    """Base query that always eagerly loads the role relationship."""
+    return select(User).options(selectinload(User.role))
+
+
 @router.get("", response_model=list[UserOut])
 async def list_users(
     page: int = Query(1, ge=1),
@@ -18,9 +24,18 @@ async def list_users(
     hierarchy_level: int | None = None,
     status: str | None = None,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_level(3)),
+    current_user: User = Depends(require_level(2)),
 ):
-    q = select(User).where(User.is_deleted == 0)
+    q = _user_query().where(User.is_deleted == 0)
+
+    # L2 can only see their own team (direct reports + themselves)
+    if current_user.hierarchy_level == 2:
+        subordinates_result = await db.execute(
+            select(User.id).where(User.manager_id == current_user.id)
+        )
+        sub_ids = [r[0] for r in subordinates_result.all()] + [current_user.id]
+        q = q.where(User.id.in_(sub_ids))
+
     if hierarchy_level:
         q = q.where(User.hierarchy_level == hierarchy_level)
     if status:
@@ -38,7 +53,7 @@ async def get_user(
 ):
     if current_user.id != user_id and current_user.hierarchy_level < 3:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-    result = await db.execute(select(User).where(User.id == user_id, User.is_deleted == 0))
+    result = await db.execute(_user_query().where(User.id == user_id, User.is_deleted == 0))
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -66,7 +81,10 @@ async def create_user(
     )
     db.add(user)
     await db.flush()
-    return user
+
+    # Re-fetch with role loaded so the response serialises correctly
+    result = await db.execute(_user_query().where(User.id == user.id))
+    return result.scalar_one()
 
 
 @router.put("/{user_id}", response_model=UserOut)
@@ -78,7 +96,7 @@ async def update_user(
 ):
     if current_user.id != user_id and current_user.hierarchy_level < 3:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-    result = await db.execute(select(User).where(User.id == user_id, User.is_deleted == 0))
+    result = await db.execute(_user_query().where(User.id == user_id, User.is_deleted == 0))
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -109,12 +127,12 @@ async def get_team(
     current_user: User = Depends(require_level(2)),
 ):
     result = await db.execute(
-        select(User).where(User.manager_id == user_id, User.is_deleted == 0)
+        _user_query().where(User.manager_id == user_id, User.is_deleted == 0)
     )
     return result.scalars().all()
 
 
-# Role endpoints
+# ── Role endpoints ──────────────────────────────────────────────────────────
 roles_router = APIRouter(prefix="/roles", tags=["roles"])
 
 
@@ -133,6 +151,7 @@ async def create_role(
     role = Role(**payload.model_dump())
     db.add(role)
     await db.flush()
+    await db.refresh(role)
     return role
 
 
